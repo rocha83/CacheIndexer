@@ -12,6 +12,7 @@ In-memory inverted lexical index for knowledge/answer retrieval with hash cachin
 - **Stemming** — Porter stemmer for PT-BR (`Rochas.PTStemmer`);
 - **Soundex** — phonetic Soundex filter adapted to PT-BR;
 - **Object cache** — `ICacheProvider` with `InMemoryCacheProvider`, `DistributedCacheProvider` (Redis/Garnet), `CompositeCacheProvider` (L1+L2), and `PersistenceChannelCacheProvider` (asynchronous event-based replication to 1+ databases).
+- **Topics & queues** — `ITopicQueueProvider` with `InMemoryTopicQueueProvider` (local, no server) and `DistributedTopicQueueProvider` (pub/sub topics + LIST queues; same connection string serves Garnet and Redis).
 
 Built on `Rochas.PTStemmer` and `Rochas.Extensions`, targeting **.NET Standard 2.1+**.
 
@@ -158,6 +159,7 @@ DataCache.Clear();
 | `DistributedCacheProvider` | `IDistributedCache` — **Redis** or **Microsoft Garnet** | multi-instance/pods, high availability |
 | `CompositeCacheProvider` | L1 in-memory + L2 distributed, write-through and **L2->L1 promotion** on read | latency + sharing |
 | `PersistenceChannelCacheProvider` | async per-subscriber channel (real fan-out via `Subscribe`), consumers persisting to 1+ DBs | master->slave event replication |
+| `ITopicQueueProvider` (`InMemory`/`Distributed`) | pub/sub topics (fan-out) + LIST queues, same string serves Garnet/Redis | cross-instance events, jobs |
 
 #### Typical pipeline
 
@@ -247,6 +249,31 @@ Action mapping in `DataDispatcher<T>`:
 
 `DispatchAsync` is `virtual` — for idempotent replication (upsert) or `DeleteAll`/`Clear` support, override it in the consumer. Per-message failures are logged and consumption continues.
 
+#### Topics and queues (Garnet / Redis)
+
+`ITopicQueueProvider` reuses `ChannelMessage`/`ChannelAction`, so `TopicDispatcher<T>` + `TopicQueueWorker<T>` persist events to the DB exactly like the persistence channel. Topic = every subscriber gets a copy (fan-out); queue = each message goes to a single consumer. Remote calls are best-effort — local delivery always happens first:
+
+```csharp
+using Rochas.CacheIndexer.Providers;
+using Rochas.CacheIndexer.Helpers;
+
+ITopicQueueProvider bus = new DistributedTopicQueueProvider("localhost:6379"); // Garnet or Redis
+ITopicQueueProvider local = new InMemoryTopicQueueProvider();                  // no server
+
+await bus.PublishAsync("orders", new PersistenceChannelCacheProvider.ChannelMessage
+{
+    Action = PersistenceChannelCacheProvider.ChannelAction.Put,
+    CacheKey = new { Id = 1 }, CacheItem = product
+});
+await bus.EnqueueAsync("jobs", msg); // point-to-point
+
+// Slave: TopicDispatcher<T> inherits the DataDispatcher<T> mapping; the worker consumes a topic (or a queue with isQueue: true):
+builder.Services.AddSingleton<ITopicQueueProvider>(bus);
+builder.Services.AddHostedService(sp => new TopicQueueWorker<Product>(
+    sp.GetRequiredService<ITopicQueueProvider>(), "orders",
+    new TopicDispatcher<Product>(repo)));
+```
+
 #### Marking a cacheable entity
 
 ```csharp
@@ -263,7 +290,7 @@ public class Product
 
 ### Tests and coverage
 
-Suite with **106 tests** (xUnit + FluentAssertions) measuring **95.69% line coverage** (866/905) and **88.14% branch** in the `Rochas.CacheIndexer` assembly (coverlet + XPlat Code Coverage, filtered to `Rochas.CacheIndexer.dll` only). Most components reach 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `PersistenceChannelWorker<T>`); `InMemoryCacheProvider` at 97%, `LexicalIndexEngine` at 92%, and `PhoneticFilter` at 91%.
+Suite with **134 tests** (xUnit + FluentAssertions) measuring **95.34% line coverage** (798/837) and **87.19% branch** in the `Rochas.CacheIndexer` assembly (coverlet + XPlat Code Coverage, filtered to `Rochas.CacheIndexer.dll` only). Most components reach 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `TopicDispatcher<T>`, `TopicQueueConfig`, `TopicQueueWorker<T>`); `InMemoryTopicQueueProvider` at ~96%, `LexicalIndexEngine` at ~95%, `DistributedTopicQueueProvider` at ~91%, and `PhoneticFilter` at 88%.
 
 Scenario coverage: word-coverage + IDF search, in-memory frequency tie-break, body/segment search, pre-computed hashes, all cache providers, and dispatcher/worker with per-message failure (log + continuity).
 
@@ -281,6 +308,7 @@ GPL v2 — free for commercial and personal use.
 - **Stemming** — Stemmer de Porter para PT-BR (`Rochas.PTStemmer`);
 - **Soundex** — filtro fonético Soundex adaptado para PT-BR;
 - **Cache de objetos** — `ICacheProvider` com `InMemoryCacheProvider`, `DistributedCacheProvider` (Redis/Garnet), `CompositeCacheProvider` (L1+L2) e `PersistenceChannelCacheProvider` (replicação assíncrona por evento a 1+ SGDB).
+- **Tópicos e filas** — `ITopicQueueProvider` com `InMemoryTopicQueueProvider` (local, sem servidor) e `DistributedTopicQueueProvider` (tópicos pub/sub + filas LIST; a mesma connection string atende Garnet e Redis).
 
 Baseada em `Rochas.PTStemmer` e `Rochas.Extensions`, compatível com **.NET Standard 2.1+**.
 
@@ -427,6 +455,7 @@ DataCache.Clear();
 | `DistributedCacheProvider` | `IDistributedCache` — **Redis** ou **Microsoft Garnet** | multi-instância/pods, alta disponibilidade |
 | `CompositeCacheProvider` | L1 in-memory + L2 distribuído, write-through e **promoção de L2→L1** na leitura | latência + compartilhamento |
 | `PersistenceChannelCacheProvider` | canal assíncrono por assinante (fan-out real via `Subscribe`), consumidores persistindo em 1+ SGDB | replicação master→slave por evento |
+| `ITopicQueueProvider` (`InMemory`/`Distributed`) | tópicos pub/sub (fan-out) + filas LIST, mesma string atende Garnet/Redis | eventos cross-instance, jobs |
 
 #### Pipeline típico
 
@@ -516,6 +545,31 @@ Mapeamento de ações no `DataDispatcher<T>`:
 
 `DispatchAsync` é `virtual` — para replicação idempotente (upsert) ou suporte a `DeleteAll`/`Clear`, sobrescreva no consumidor. Falhas por mensagem são registradas no logger e o consumo continua.
 
+#### Tópicos e filas (Garnet / Redis)
+
+`ITopicQueueProvider` reutiliza `ChannelMessage`/`ChannelAction`, então `TopicDispatcher<T>` + `TopicQueueWorker<T>` persistem eventos no SGDB exatamente como o canal de persistência. Tópico = cada assinante recebe uma cópia (fan-out); fila = cada mensagem vai para um único consumidor. Chamadas remotas são best-effort — a entrega local sempre acontece primeiro:
+
+```csharp
+using Rochas.CacheIndexer.Providers;
+using Rochas.CacheIndexer.Helpers;
+
+ITopicQueueProvider bus = new DistributedTopicQueueProvider("localhost:6379"); // Garnet ou Redis
+ITopicQueueProvider local = new InMemoryTopicQueueProvider();                  // sem servidor
+
+await bus.PublishAsync("orders", new PersistenceChannelCacheProvider.ChannelMessage
+{
+    Action = PersistenceChannelCacheProvider.ChannelAction.Put,
+    CacheKey = new { Id = 1 }, CacheItem = product
+});
+await bus.EnqueueAsync("jobs", msg); // ponto-a-ponto
+
+// Slave: TopicDispatcher<T> herda o mapeamento do DataDispatcher<T>; o worker consome um tópico (ou fila com isQueue: true):
+builder.Services.AddSingleton<ITopicQueueProvider>(bus);
+builder.Services.AddHostedService(sp => new TopicQueueWorker<Product>(
+    sp.GetRequiredService<ITopicQueueProvider>(), "orders",
+    new TopicDispatcher<Product>(repo)));
+```
+
 #### Marcação de entidade cacheável
 
 ```csharp
@@ -532,7 +586,7 @@ public class Product
 
 ### Testes e cobertura
 
-Suíte com **106 testes** (xUnit + FluentAssertions) medindo **95,69% de cobertura de linhas** (866/905) e **88,14% de branch** no assembly `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtrado apenas para `Rochas.CacheIndexer.dll`). A maioria dos componentes atinge 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `PersistenceChannelWorker<T>`); `InMemoryCacheProvider` com 97%, `LexicalIndexEngine` com 92% e `PhoneticFilter` com 91%.
+Suíte com **134 testes** (xUnit + FluentAssertions) medindo **95,34% de cobertura de linhas** (798/837) e **87,19% de branch** no assembly `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtrado apenas para `Rochas.CacheIndexer.dll`). A maioria dos componentes atinge 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `TopicDispatcher<T>`, `TopicQueueConfig`, `TopicQueueWorker<T>`); `InMemoryTopicQueueProvider` com ~96%, `LexicalIndexEngine` com ~95%, `DistributedTopicQueueProvider` com ~91% e `PhoneticFilter` com 88%.
 
 Cobertura por cenário: busca com cobertura de palavras + IDF, desempate por frequência em memória, busca por corpo/segmento, hashes pré-computados, todos os providers de cache e dispatcher/worker com falha por mensagem (log + continuidade).
 
@@ -550,6 +604,7 @@ GPL v2 — livre para uso comercial e pessoal.
 - **Stemming** — Stemmer de Porter para PT-BR (`Rochas.PTStemmer`);
 - **Soundex** — filtro fonético Soundex adaptado a PT-BR;
 - **Caché de objetos** — `ICacheProvider` con `InMemoryCacheProvider`, `DistributedCacheProvider` (Redis/Garnet), `CompositeCacheProvider` (L1+L2) y `PersistenceChannelCacheProvider` (replicación asíncrona por evento a 1+ bases de datos).
+- **Tópicos y colas** — `ITopicQueueProvider` con `InMemoryTopicQueueProvider` (local, sin servidor) y `DistributedTopicQueueProvider` (tópicos pub/sub + colas LIST; la misma connection string sirve para Garnet y Redis).
 
 Basado en `Rochas.PTStemmer` y `Rochas.Extensions`, compatible con **.NET Standard 2.1+**.
 
@@ -696,6 +751,7 @@ DataCache.Clear();
 | `DistributedCacheProvider` | `IDistributedCache` — **Redis** o **Microsoft Garnet** | multi-instancia/pods, alta disponibilidad |
 | `CompositeCacheProvider` | L1 en memoria + L2 distribuido, write-through y **promoción de L2→L1** en la lectura | latencia + compartición |
 | `PersistenceChannelCacheProvider` | canal asíncrono por suscriptor (fan-out real vía `Subscribe`), consumidores persistiendo en 1+ bases de datos | replicación master→slave por evento |
+| `ITopicQueueProvider` (`InMemory`/`Distributed`) | tópicos pub/sub (fan-out) + colas LIST, misma string sirve para Garnet/Redis | eventos cross-instance, jobs |
 
 #### Pipeline típico
 
@@ -785,6 +841,31 @@ Mapeo de acciones en `DataDispatcher<T>`:
 
 `DispatchAsync` es `virtual` — para replicación idempotente (upsert) o soporte de `DeleteAll`/`Clear`, sobrescríbelo en el consumidor. Los fallos por mensaje se registran en el logger y el consumo continúa.
 
+#### Tópicos y colas (Garnet / Redis)
+
+`ITopicQueueProvider` reutiliza `ChannelMessage`/`ChannelAction`, así que `TopicDispatcher<T>` + `TopicQueueWorker<T>` persisten eventos en la BD exactamente como el canal de persistencia. Tópico = cada suscriptor recibe una copia (fan-out); cola = cada mensaje va a un único consumidor. Las llamadas remotas son best-effort — la entrega local siempre ocurre primero:
+
+```csharp
+using Rochas.CacheIndexer.Providers;
+using Rochas.CacheIndexer.Helpers;
+
+ITopicQueueProvider bus = new DistributedTopicQueueProvider("localhost:6379"); // Garnet o Redis
+ITopicQueueProvider local = new InMemoryTopicQueueProvider();                  // sin servidor
+
+await bus.PublishAsync("orders", new PersistenceChannelCacheProvider.ChannelMessage
+{
+    Action = PersistenceChannelCacheProvider.ChannelAction.Put,
+    CacheKey = new { Id = 1 }, CacheItem = product
+});
+await bus.EnqueueAsync("jobs", msg); // punto a punto
+
+// Slave: TopicDispatcher<T> hereda el mapeo de DataDispatcher<T>; el worker consume un tópico (o cola con isQueue: true):
+builder.Services.AddSingleton<ITopicQueueProvider>(bus);
+builder.Services.AddHostedService(sp => new TopicQueueWorker<Product>(
+    sp.GetRequiredService<ITopicQueueProvider>(), "orders",
+    new TopicDispatcher<Product>(repo)));
+```
+
 #### Marcando una entidad cacheable
 
 ```csharp
@@ -801,7 +882,7 @@ public class Product
 
 ### Pruebas y cobertura
 
-Suite con **106 pruebas** (xUnit + FluentAssertions) midiendo **95,69% de cobertura de líneas** (866/905) y **88,14% de branch** en el ensamblado `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtrado solo para `Rochas.CacheIndexer.dll`). La mayoría de los componentes alcanza el 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `PersistenceChannelWorker<T>`); `InMemoryCacheProvider` con 97%, `LexicalIndexEngine` con 92% y `PhoneticFilter` con 91%.
+Suite con **134 pruebas** (xUnit + FluentAssertions) midiendo **95,34% de cobertura de líneas** (798/837) y **87,19% de branch** en el ensamblado `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtrado solo para `Rochas.CacheIndexer.dll`). La mayoría de los componentes alcanza el 100% (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `TopicDispatcher<T>`, `TopicQueueConfig`, `TopicQueueWorker<T>`); `InMemoryTopicQueueProvider` con ~96%, `LexicalIndexEngine` con ~95%, `DistributedTopicQueueProvider` con ~91% y `PhoneticFilter` con 88%.
 
 Cobertura por escenario: búsqueda con cobertura de palabras + IDF, desempate por frecuencia en memoria, búsqueda por cuerpo/segmento, hashes precalculados, todos los proveedores de caché y dispatcher/worker con fallo por mensaje (log + continuidad).
 
@@ -819,6 +900,7 @@ Index lexical inversé en mémoire pour la recherche de connaissances/réponses 
 - **Stemming** — stemmer de Porter pour le PT-BR (`Rochas.PTStemmer`) ;
 - **Soundex** — filtre phonétique Soundex adapté au PT-BR ;
 - **Cache d'objets** — `ICacheProvider` avec `InMemoryCacheProvider`, `DistributedCacheProvider` (Redis/Garnet), `CompositeCacheProvider` (L1+L2) et `PersistenceChannelCacheProvider` (réplication asynchrone par événement vers 1+ bases de données).
+- **Topics et files** — `ITopicQueueProvider` avec `InMemoryTopicQueueProvider` (local, sans serveur) et `DistributedTopicQueueProvider` (topics pub/sub + files LIST ; la même connection string sert pour Garnet et Redis).
 
 Basé sur `Rochas.PTStemmer` et `Rochas.Extensions`, compatible avec **.NET Standard 2.1+**.
 
@@ -965,6 +1047,7 @@ DataCache.Clear();
 | `DistributedCacheProvider` | `IDistributedCache` — **Redis** ou **Microsoft Garnet** | multi-instances/pods, haute disponibilité |
 | `CompositeCacheProvider` | L1 en mémoire + L2 distribué, write-through et **promotion L2→L1** en lecture | latence + partage |
 | `PersistenceChannelCacheProvider` | canal asynchrone par abonné (vrai fan-out via `Subscribe`), consommateurs persistant sur 1+ bases de données | réplication master→slave par événement |
+| `ITopicQueueProvider` (`InMemory`/`Distributed`) | topics pub/sub (fan-out) + files LIST, même string pour Garnet/Redis | événements cross-instance, jobs |
 
 #### Pipeline type
 
@@ -1054,6 +1137,31 @@ Mappage des actions dans `DataDispatcher<T>` :
 
 `DispatchAsync` est `virtual` — pour une réplication idempotente (upsert) ou la prise en charge de `DeleteAll`/`Clear`, remplacez-le dans le consommateur. Les échecs par message sont consignés dans le logger et la consommation continue.
 
+#### Topics et files (Garnet / Redis)
+
+`ITopicQueueProvider` réutilise `ChannelMessage`/`ChannelAction` : `TopicDispatcher<T>` + `TopicQueueWorker<T>` persistent les événements en base exactement comme le canal de persistance. Topic = chaque abonné reçoit une copie (fan-out) ; file = chaque message va à un seul consommateur. Les appels distants sont best-effort — la livraison locale a toujours lieu en premier :
+
+```csharp
+using Rochas.CacheIndexer.Providers;
+using Rochas.CacheIndexer.Helpers;
+
+ITopicQueueProvider bus = new DistributedTopicQueueProvider("localhost:6379"); // Garnet ou Redis
+ITopicQueueProvider local = new InMemoryTopicQueueProvider();                  // sans serveur
+
+await bus.PublishAsync("orders", new PersistenceChannelCacheProvider.ChannelMessage
+{
+    Action = PersistenceChannelCacheProvider.ChannelAction.Put,
+    CacheKey = new { Id = 1 }, CacheItem = product
+});
+await bus.EnqueueAsync("jobs", msg); // point à point
+
+// Slave : TopicDispatcher<T> hérite du mappage de DataDispatcher<T> ; le worker consomme un topic (ou une file avec isQueue: true) :
+builder.Services.AddSingleton<ITopicQueueProvider>(bus);
+builder.Services.AddHostedService(sp => new TopicQueueWorker<Product>(
+    sp.GetRequiredService<ITopicQueueProvider>(), "orders",
+    new TopicDispatcher<Product>(repo)));
+```
+
 #### Marquer une entité cacheable
 
 ```csharp
@@ -1070,7 +1178,7 @@ public class Product
 
 ### Tests et couverture
 
-Suite de **106 tests** (xUnit + FluentAssertions) mesurant **95,69 % de couverture de lignes** (866/905) et **88,14 % de branches** dans l'assembly `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtré uniquement sur `Rochas.CacheIndexer.dll`). La plupart des composants atteignent 100 % (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `PersistenceChannelWorker<T>`) ; `InMemoryCacheProvider` à 97 %, `LexicalIndexEngine` à 92 % et `PhoneticFilter` à 91 %.
+Suite de **134 tests** (xUnit + FluentAssertions) mesurant **95,34 % de couverture de lignes** (798/837) et **87,19 % de branches** dans l'assembly `Rochas.CacheIndexer` (coverlet + XPlat Code Coverage, filtré uniquement sur `Rochas.CacheIndexer.dll`). La plupart des composants atteignent 100 % (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `TopicDispatcher<T>`, `TopicQueueConfig`, `TopicQueueWorker<T>`) ; `InMemoryTopicQueueProvider` à ~96 %, `LexicalIndexEngine` à ~95 %, `DistributedTopicQueueProvider` à ~91 % et `PhoneticFilter` à 88 %.
 
 Couverture par scénario : recherche avec couverture de mots + IDF, départage par fréquence en mémoire, recherche par corps/segment, hachages précalculés, tous les fournisseurs de cache et dispatcher/worker avec échec par message (log + continuité).
 
@@ -1088,6 +1196,7 @@ In-Memory-invertierter lexikalischer Index für die Suche nach Wissen/Antworten 
 - **Stemming** — Porter-Stemmer für PT-BR (`Rochas.PTStemmer`);
 - **Soundex** — phonetischer Soundex-Filter, angepasst an PT-BR;
 - **Objekt-Cache** — `ICacheProvider` mit `InMemoryCacheProvider`, `DistributedCacheProvider` (Redis/Garnet), `CompositeCacheProvider` (L1+L2) und `PersistenceChannelCacheProvider` (asynchrone ereignisbasierte Replikation auf 1+ Datenbanken).
+- **Topics und Queues** — `ITopicQueueProvider` mit `InMemoryTopicQueueProvider` (lokal, ohne Server) und `DistributedTopicQueueProvider` (Pub/Sub-Topics + LIST-Queues; derselbe Connection String gilt für Garnet und Redis).
 
 Basiert auf `Rochas.PTStemmer` und `Rochas.Extensions`, kompatibel mit **.NET Standard 2.1+**.
 
@@ -1234,6 +1343,7 @@ DataCache.Clear();
 | `DistributedCacheProvider` | `IDistributedCache` — **Redis** oder **Microsoft Garnet** | Multi-Instanz/Pods, hohe Verfügbarkeit |
 | `CompositeCacheProvider` | L1 In-Memory + L2 verteilt, Write-through und **L2→L1-Promotion** beim Lesen | Latenz + Freigabe |
 | `PersistenceChannelCacheProvider` | asynchroner Kanal pro Abonnent (echtes Fan-out via `Subscribe`), Verbraucher persistieren auf 1+ Datenbanken | Master→Slave-Ereignisreplikation |
+| `ITopicQueueProvider` (`InMemory`/`Distributed`) | Pub/Sub-Topics (Fan-out) + LIST-Queues, derselbe String für Garnet/Redis | instanzübergreifende Events, Jobs |
 
 #### Typische Pipeline
 
@@ -1323,6 +1433,31 @@ Aktionszuordnung in `DataDispatcher<T>`:
 
 `DispatchAsync` ist `virtual` — für idempotente Replikation (Upsert) oder `DeleteAll`/`Clear`-Unterstützung im Verbraucher überschreiben. Fehler pro Nachricht werden protokolliert und der Konsum läuft weiter.
 
+#### Topics und Queues (Garnet / Redis)
+
+`ITopicQueueProvider` nutzt `ChannelMessage`/`ChannelAction` wieder: `TopicDispatcher<T>` + `TopicQueueWorker<T>` persistieren Events genau wie der Persistenzkanal in der DB. Topic = jeder Abonnent erhält eine Kopie (Fan-out); Queue = jede Nachricht geht an genau einen Verbraucher. Remote-Aufrufe sind Best-effort — die lokale Zustellung erfolgt immer zuerst:
+
+```csharp
+using Rochas.CacheIndexer.Providers;
+using Rochas.CacheIndexer.Helpers;
+
+ITopicQueueProvider bus = new DistributedTopicQueueProvider("localhost:6379"); // Garnet oder Redis
+ITopicQueueProvider local = new InMemoryTopicQueueProvider();                  // ohne Server
+
+await bus.PublishAsync("orders", new PersistenceChannelCacheProvider.ChannelMessage
+{
+    Action = PersistenceChannelCacheProvider.ChannelAction.Put,
+    CacheKey = new { Id = 1 }, CacheItem = product
+});
+await bus.EnqueueAsync("jobs", msg); // Punkt-zu-Punkt
+
+// Slave: TopicDispatcher<T> erbt das Mapping von DataDispatcher<T>; der Worker konsumiert ein Topic (oder mit isQueue: true eine Queue):
+builder.Services.AddSingleton<ITopicQueueProvider>(bus);
+builder.Services.AddHostedService(sp => new TopicQueueWorker<Product>(
+    sp.GetRequiredService<ITopicQueueProvider>(), "orders",
+    new TopicDispatcher<Product>(repo)));
+```
+
 #### Cachebare Entität markieren
 
 ```csharp
@@ -1339,7 +1474,7 @@ public class Product
 
 ### Tests und Abdeckung
 
-Suite mit **106 Tests** (xUnit + FluentAssertions), die **95,69 % Zeilenabdeckung** (866/905) und **88,14 % Branch** in der Assembly `Rochas.CacheIndexer` misst (coverlet + XPlat Code Coverage, nur auf `Rochas.CacheIndexer.dll` gefiltert). Die meisten Komponenten erreichen 100 % (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `PersistenceChannelWorker<T>`); `InMemoryCacheProvider` 97 %, `LexicalIndexEngine` 92 % und `PhoneticFilter` 91 %.
+Suite mit **134 Tests** (xUnit + FluentAssertions), die **95,34 % Zeilenabdeckung** (798/837) und **87,19 % Branch** in der Assembly `Rochas.CacheIndexer` misst (coverlet + XPlat Code Coverage, nur auf `Rochas.CacheIndexer.dll` gefiltert). Die meisten Komponenten erreichen 100 % (`CacheIndexer` + `FindBestMatch`, `CompositeCacheProvider`, `DataCache`, `DistributedCacheProvider`, `PersistenceChannelCacheProvider`, `DataDispatcher<T>`, `TopicDispatcher<T>`, `TopicQueueConfig`, `TopicQueueWorker<T>`); `InMemoryTopicQueueProvider` ~96 %, `LexicalIndexEngine` ~95 %, `DistributedTopicQueueProvider` ~91 % und `PhoneticFilter` 88 %.
 
 Szenarioabdeckung: Suche mit Wortabdeckung + IDF, Tie-Break per In-Memory-Frequenz, Suche nach Body/Segment, vorberechnete Hashes, alle Cache-Anbieter und Dispatcher/Worker mit Fehler pro Nachricht (Log + Kontinuität).
 
