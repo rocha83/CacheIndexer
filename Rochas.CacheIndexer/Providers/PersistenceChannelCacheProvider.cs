@@ -39,13 +39,34 @@ namespace Rochas.CacheIndexer.Providers
             public object CacheItem { get; set; }
             public bool DeleteAll { get; set; }
             public DateTime Timestamp { get; set; } = DateTime.UtcNow;
+
+            /// <summary>Estado da barreira (só em mensagens <see cref="ChannelAction.Barrier"/>).</summary>
+            internal FlushState Barrier { get; set; }
         }
 
         public enum ChannelAction
         {
             Put,
             Del,
-            Clear
+            Clear,
+            /// <summary>Barreira de flush: nunca chega ao repositório; cada consumidor sinaliza e segue.</summary>
+            Barrier
+        }
+
+        /// <summary>Contagem regressiva de uma barreira de flush (um sinal por consumidor).</summary>
+        internal sealed class FlushState
+        {
+            private int _remaining;
+            private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public FlushState(int consumers) => _remaining = consumers;
+            public Task Task => _tcs.Task;
+
+            public void Signal()
+            {
+                if (Interlocked.Decrement(ref _remaining) == 0)
+                    _tcs.TrySetResult(true);
+            }
         }
 
         public object Get(object cacheKey)
@@ -126,6 +147,13 @@ namespace Rochas.CacheIndexer.Providers
                     yield break;
                 }
 
+                // Barreira de flush: sinaliza e NÃO vaza para o consumidor.
+                if (msg.Action == ChannelAction.Barrier)
+                {
+                    msg.Barrier?.Signal();
+                    continue;
+                }
+
                 yield return msg;
             }
         }
@@ -134,6 +162,44 @@ namespace Rochas.CacheIndexer.Providers
         {
             foreach (var subscriber in _subscribers)
                 subscriber.Value.Writer.TryWrite(msg);
+        }
+
+        /// <summary>
+        /// Aguarda a entrega total: publica uma barreira que cada consumidor
+        /// sinaliza ao alcançar (após processar tudo que veio antes). Resolve
+        /// quando o ÚLTIMO consumidor sinaliza; expira com TimeoutException
+        /// (falha alto — sem perda silenciosa). Não persiste nada.
+        /// </summary>
+        public Task FlushAsync(TimeSpan timeout) => FlushAsync(timeout, CancellationToken.None);
+
+        public async Task FlushAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            var writers = new List<Channel<ChannelMessage>>();
+            foreach (var subscriber in _subscribers)
+                writers.Add(subscriber.Value);
+            if (writers.Count == 0)
+                return;
+
+            var barrier = new FlushState(writers.Count);
+            var msg = new ChannelMessage { Action = ChannelAction.Barrier, Barrier = barrier };
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
+            cts.CancelAfter(timeout);
+            try
+            {
+                foreach (var channel in writers)
+                    await channel.Writer.WriteAsync(msg, cts.Token).ConfigureAwait(false);
+                // netstandard2.1 não tem Task.WaitAsync: WhenAny + Delay com o mesmo token.
+                var winner = await Task.WhenAny(barrier.Task,
+                    Task.Delay(timeout, cts.Token)).ConfigureAwait(false);
+                if (!ReferenceEquals(winner, barrier.Task) || !barrier.Task.IsCompletedSuccessfully)
+                    throw new TimeoutException(
+                        $"Flush timeout após {timeout.TotalMilliseconds}ms: nem todos os consumidores drenaram.");
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_cts.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Flush timeout após {timeout.TotalMilliseconds}ms: nem todos os consumidores drenaram.");
+            }
         }
 
         /// <summary>Encerra o canal e interrompe todos os consumidores.</summary>

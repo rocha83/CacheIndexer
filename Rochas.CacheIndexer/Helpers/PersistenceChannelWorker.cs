@@ -47,6 +47,12 @@ namespace Rochas.CacheIndexer.Helpers
         {
             await foreach (var msg in _reader.ReadAllAsync(stoppingToken))
             {
+                // Barreira de flush: sinaliza e segue — nunca vai ao repositório.
+                if (msg.Action == PersistenceChannelCacheProvider.ChannelAction.Barrier)
+                {
+                    msg.Barrier?.Signal();
+                    continue;
+                }
                 try
                 {
                     await _dispatcher.DispatchAsync(msg, stoppingToken);
