@@ -49,6 +49,8 @@ namespace Rochas.CacheIndexer.Providers
             Put,
             Del,
             Clear,
+            /// <summary>Atualização: CacheItem = entidade cheia (SET), CacheKey = filtro (WHERE).</summary>
+            Update,
             /// <summary>Barreira de flush: nunca chega ao repositório; cada consumidor sinaliza e segue.</summary>
             Barrier
         }
@@ -92,6 +94,22 @@ namespace Rochas.CacheIndexer.Providers
                 CacheKey = cacheKey,
                 CacheItem = null,
                 DeleteAll = deleteAll
+            });
+        }
+
+        /// <summary>
+        /// Publica uma atualização: CacheItem leva a entidade cheia (SET) e
+        /// CacheKey o filtro (WHERE). Exige entidade cheia (load-modify-write),
+        /// parcial esparsa quebra NOT NULL como no repositório direto.
+        /// </summary>
+        public void Update(object cacheKey, object cacheItem)
+        {
+            _inner.Put(cacheKey, cacheItem);
+            Broadcast(new ChannelMessage
+            {
+                Action = ChannelAction.Update,
+                CacheKey = cacheKey,
+                CacheItem = cacheItem
             });
         }
 

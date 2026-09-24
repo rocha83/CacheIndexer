@@ -13,6 +13,7 @@ namespace Rochas.CacheIndexer.Helpers
     /// Mapeamento de ações:
     ///   - Put   → IPersistenceRepository.Add(entity)     (replicar escrita no slave)
     ///   - Del   → IPersistenceRepository.Remove(filter)  (remover por filtro de chave)
+    ///   - Update → IPersistenceRepository.Update(entity, filter) (entidade cheia + filtro)
     ///   - Clear → não suportado pela interface (lance NotSupportedException)
     ///
     /// O método DispatchAsync é virtual: para replicação idempotente (upsert) ou
@@ -47,6 +48,10 @@ namespace Rochas.CacheIndexer.Helpers
                             "DeleteAll não é suportado por IPersistenceRepository (requer TRUNCATE). " +
                             "Sobrescreva DispatchAsync para um comportamento customizado.");
                     await _repository.Remove((T)msg.CacheKey).ConfigureAwait(false);
+                    break;
+
+                case PersistenceChannelCacheProvider.ChannelAction.Update:
+                    await _repository.Update((T)msg.CacheItem, (T)msg.CacheKey).ConfigureAwait(false);
                     break;
 
                 case PersistenceChannelCacheProvider.ChannelAction.Clear:

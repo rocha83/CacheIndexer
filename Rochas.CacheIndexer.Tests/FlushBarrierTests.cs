@@ -22,11 +22,13 @@ namespace Rochas.CacheIndexer.Tests
         private class Item
         {
             public int Id { get; set; }
+            public string Name { get; set; }
         }
 
         private class FakeRepo : IPersistenceRepository<Item>
         {
             public ConcurrentQueue<Item> Added { get; } = new();
+            public ConcurrentQueue<(Item entity, Item filter)> Updated { get; } = new();
             public void Initialize(string databaseFileName, string tableScript) { }
             public Task<int> Add(Item entity, bool persistComposition = false)
             {
@@ -36,7 +38,11 @@ namespace Rochas.CacheIndexer.Tests
             public int AddSync(Item entity, bool persistComposition = false) => 1;
             public Task AddRange(IEnumerable<Item> entities, bool persistComposition = false) => Task.CompletedTask;
             public void AddRangeSync(IEnumerable<Item> entities, bool persistComposition = false) { }
-            public Task<int> Update(Item entity, Item filterEntity, bool persistComposition = false) => Task.FromResult(0);
+            public Task<int> Update(Item entity, Item filterEntity, bool persistComposition = false)
+            {
+                Updated.Enqueue((entity, filterEntity));
+                return Task.FromResult(1);
+            }
             public int UpdateSync(Item entity, Item filterEntity, bool persistComposition = false) => 0;
             public Task<int> Remove(Item filterEntity) => Task.FromResult(0);
             public int RemoveSync(Item filterEntity) => 0;
@@ -109,6 +115,42 @@ namespace Rochas.CacheIndexer.Tests
             finally
             {
                 await worker.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Update_PropagatesEntityAndFilter_ToAllConsumers()
+        {
+            var provider = new PersistenceChannelCacheProvider(new InMemoryCacheProvider());
+            var r1 = new FakeRepo();
+            var r2 = new FakeRepo();
+            var w1 = new PersistenceChannelWorker<Item>(provider, new DataDispatcher<Item>(r1));
+            var w2 = new PersistenceChannelWorker<Item>(provider, new DataDispatcher<Item>(r2));
+            await w1.StartAsync(CancellationToken.None);
+            await w2.StartAsync(CancellationToken.None);
+            try
+            {
+                for (var i = 1; i <= 5; i++)
+                    provider.Put(i, new Item { Id = i });
+                await provider.FlushAsync(TimeSpan.FromSeconds(15));
+
+                for (var i = 1; i <= 5; i++)
+                    provider.Update(new Item { Id = i }, new Item { Id = i, Name = $"Upd-{i}" });
+                await provider.FlushAsync(TimeSpan.FromSeconds(15));
+
+                foreach (var repo in new[] { r1, r2 })
+                {
+                    repo.Updated.Count.Should().Be(5);
+                    repo.Updated.Select(u => u.filter.Id).OrderBy(x => x)
+                        .Should().BeEquivalentTo(new[] { 1, 2, 3, 4, 5 });
+                    repo.Updated.Select(u => u.entity.Name).OrderBy(x => x)
+                        .Should().BeEquivalentTo(new[] { "Upd-1", "Upd-2", "Upd-3", "Upd-4", "Upd-5" });
+                }
+            }
+            finally
+            {
+                await w1.StopAsync(CancellationToken.None);
+                await w2.StopAsync(CancellationToken.None);
             }
         }
 
