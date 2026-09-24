@@ -113,6 +113,26 @@ namespace Rochas.CacheIndexer.Tests
         }
 
         [Fact]
+        public async Task Provider_Implements_IChannelCacheProvider()
+        {
+            var provider = new PersistenceChannelCacheProvider(new InMemoryCacheProvider());
+            var channel = provider as IChannelCacheProvider;
+            channel.Should().NotBeNull();
+
+            var worker = new PersistenceChannelWorker<Item>(provider, new DataDispatcher<Item>(new FakeRepo()));
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                provider.Put(1, new Item { Id = 1 });
+                await channel.FlushAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
         public async Task Flush_NoSubscribers_ReturnsImmediately()
         {
             var provider = new PersistenceChannelCacheProvider(new InMemoryCacheProvider());

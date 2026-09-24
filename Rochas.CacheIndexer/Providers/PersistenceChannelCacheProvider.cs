@@ -20,7 +20,7 @@ namespace Rochas.CacheIndexer.Providers
     /// além da capacidade, eventos são descartados só para ele. Capacity &lt;= 0 cria
     /// canal unbounded (nenhuma perda).
     /// </summary>
-    public class PersistenceChannelCacheProvider : ICacheProvider, IDisposable
+    public class PersistenceChannelCacheProvider : ICacheProvider, IChannelCacheProvider, IDisposable
     {
         private readonly ICacheProvider _inner;
         private readonly ConcurrentDictionary<Guid, Channel<ChannelMessage>> _subscribers = new();
