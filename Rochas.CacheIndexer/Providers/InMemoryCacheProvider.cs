@@ -14,10 +14,14 @@ namespace Rochas.CacheIndexer.Providers
     /// A chave combina hash do tipo com a chave serializada, permitindo que
     /// tipos diferentes coexistam com a mesma chave de negócio.
     /// </summary>
-    public class InMemoryCacheProvider : ICacheProvider
+    public class InMemoryCacheProvider : IAtomicCacheProvider
     {
         private ConcurrentDictionary<KeyValuePair<uint, string>, object> cacheItems =
             new ConcurrentDictionary<KeyValuePair<uint, string>, object>();
+
+        // Expiração por chave (somente itens inseridos via TryAdd). Itens de Put não expiram.
+        private readonly ConcurrentDictionary<KeyValuePair<uint, string>, DateTime> _expires =
+            new ConcurrentDictionary<KeyValuePair<uint, string>, DateTime>();
 
         private readonly int _memorySizeLimit;
 
@@ -35,7 +39,7 @@ namespace Rochas.CacheIndexer.Providers
             {
                 var serialCacheKey = BuildCacheKey(cacheKey);
 
-                if (cacheItems.ContainsKey(serialCacheKey))
+                if (cacheItems.ContainsKey(serialCacheKey) && !IsExpired(serialCacheKey))
                     result = cacheItems[serialCacheKey];
             }
 
@@ -54,7 +58,7 @@ namespace Rochas.CacheIndexer.Providers
 
                 var serialCacheKey = BuildCacheKey(cacheKey);
 
-                if (!cacheItems.ContainsKey(serialCacheKey))
+                if (!cacheItems.ContainsKey(serialCacheKey) || IsExpired(serialCacheKey))
                     cacheItems.TryAdd(serialCacheKey, cacheItem);
             }
         }
@@ -65,14 +69,13 @@ namespace Rochas.CacheIndexer.Providers
             {
                 var serialCacheKey = BuildCacheKey(cacheKey);
 
-                if (cacheItems.ContainsKey(serialCacheKey))
-                    cacheItems.TryRemove(serialCacheKey, out var _fake);
+                RemoveEntry(serialCacheKey);
 
                 if (deleteAll)
                 {
                     var typeKey = ComputeTypeHash(cacheKey.GetType());
                     foreach (var key in cacheItems.Keys.Where(k => k.Key.Equals(typeKey)).ToList())
-                        cacheItems.TryRemove(key, out var _fake2);
+                        RemoveEntry(key);
                 }
             }
         }
@@ -80,6 +83,78 @@ namespace Rochas.CacheIndexer.Providers
         public void Clear()
         {
             cacheItems = new ConcurrentDictionary<KeyValuePair<uint, string>, object>();
+            _expires.Clear();
+        }
+
+        /// <summary>
+        /// Claim atômico com TTL: insere apenas se a chave estiver ausente (ou expirada).
+        /// Retorna <c>true</c> somente para o vencedor da corrida.
+        /// </summary>
+        public bool TryAdd(object cacheKey, object cacheItem, TimeSpan ttl)
+        {
+            if (cacheKey == null) throw new ArgumentNullException(nameof(cacheKey));
+            if (cacheItem == null) throw new ArgumentNullException(nameof(cacheItem));
+            if (ttl <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(ttl), "TTL deve ser positivo.");
+
+            CheckMemoryUsage();
+            var serialCacheKey = BuildCacheKey(cacheKey);
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (cacheItems.ContainsKey(serialCacheKey) && !IsExpired(serialCacheKey))
+                    return false;
+
+                // Reserva a expiração antes do item: quem perde a corrida desfaz só a própria reserva.
+                var reserved = _expires.TryAdd(serialCacheKey, DateTime.UtcNow.Add(ttl));
+                if (!reserved)
+                    continue; // outra thread está inserindo/expirando: reavalia no topo
+
+                if (cacheItems.TryAdd(serialCacheKey, cacheItem))
+                    return true;
+
+                _expires.TryRemove(serialCacheKey, out _);
+            }
+
+            return false;
+        }
+
+        /// <summary>Indica se a chave existe e está dentro do TTL.</summary>
+        public bool Exists(object cacheKey)
+        {
+            if (cacheKey == null) return false;
+            var serialCacheKey = BuildCacheKey(cacheKey);
+            return cacheItems.ContainsKey(serialCacheKey) && !IsExpired(serialCacheKey);
+        }
+
+        /// <summary>Redefine o TTL de uma chave existente; <c>false</c> se ausente/expirada.</summary>
+        public bool TryExpire(object cacheKey, TimeSpan ttl)
+        {
+            if (cacheKey == null) throw new ArgumentNullException(nameof(cacheKey));
+            if (ttl <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(ttl), "TTL deve ser positivo.");
+
+            var serialCacheKey = BuildCacheKey(cacheKey);
+            if (!cacheItems.ContainsKey(serialCacheKey) || IsExpired(serialCacheKey))
+                return false;
+
+            _expires[serialCacheKey] = DateTime.UtcNow.Add(ttl);
+            return true;
+        }
+
+        private bool IsExpired(KeyValuePair<uint, string> serialCacheKey)
+        {
+            if (_expires.TryGetValue(serialCacheKey, out var expiresUtc) && expiresUtc <= DateTime.UtcNow)
+            {
+                RemoveEntry(serialCacheKey);
+                return true;
+            }
+
+            return false;
+        }
+
+        private void RemoveEntry(KeyValuePair<uint, string> serialCacheKey)
+        {
+            cacheItems.TryRemove(serialCacheKey, out _);
+            _expires.TryRemove(serialCacheKey, out _);
         }
 
         private void CheckMemoryUsage()

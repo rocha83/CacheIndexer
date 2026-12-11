@@ -20,7 +20,7 @@ namespace Rochas.CacheIndexer.Providers
     /// além da capacidade, eventos são descartados só para ele. Capacity &lt;= 0 cria
     /// canal unbounded (nenhuma perda).
     /// </summary>
-    public class PersistenceChannelCacheProvider : ICacheProvider, IChannelCacheProvider, IDisposable
+    public class PersistenceChannelCacheProvider : ICacheProvider, IChannelCacheProvider, IAtomicCacheProvider, IDisposable
     {
         private readonly ICacheProvider _inner;
         private readonly ConcurrentDictionary<Guid, Channel<ChannelMessage>> _subscribers = new();
@@ -113,6 +113,51 @@ namespace Rochas.CacheIndexer.Providers
             });
         }
 
+        /// <summary>
+        /// Claim atômico com TTL sobre o provider interno (requer
+        /// <see cref="IAtomicCacheProvider"/>). Somente o vencedor publica o evento
+        /// <see cref="ChannelAction.Put"/> no canal (replicação).
+        /// </summary>
+        public bool TryAdd(object cacheKey, object cacheItem, TimeSpan ttl)
+        {
+            if (!(_inner is IAtomicCacheProvider atomic))
+                throw new NotSupportedException(
+                    "PersistenceChannelCacheProvider.TryAdd requer inner IAtomicCacheProvider.");
+
+            var won = atomic.TryAdd(cacheKey, cacheItem, ttl);
+            if (won)
+            {
+                Broadcast(new ChannelMessage
+                {
+                    Action = ChannelAction.Put,
+                    CacheKey = cacheKey,
+                    CacheItem = cacheItem
+                });
+            }
+
+            return won;
+        }
+
+        /// <summary>Indica se a chave existe no inner e está dentro do TTL.</summary>
+        public bool Exists(object cacheKey)
+            => _inner is IAtomicCacheProvider atomic
+                ? atomic.Exists(cacheKey)
+                : _inner.Get(cacheKey) != null;
+
+        /// <summary>
+        /// Redefine o TTL no nó local. A expiração NÃO é replicada pelo canal
+        /// (ChannelMessage não carrega TTL): consumidores mantêm o item até
+        /// Del/Clear explícito.
+        /// </summary>
+        public bool TryExpire(object cacheKey, TimeSpan ttl)
+        {
+            if (!(_inner is IAtomicCacheProvider atomic))
+                throw new NotSupportedException(
+                    "PersistenceChannelCacheProvider.TryExpire requer inner IAtomicCacheProvider.");
+
+            return atomic.TryExpire(cacheKey, ttl);
+        }
+
         public void Clear()
         {
             _inner.Clear();
@@ -150,9 +195,22 @@ namespace Rochas.CacheIndexer.Providers
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             var reader = Subscribe();
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken, _cts.Token);
 
+            CancellationTokenSource linkedCts = null;
+            try
+            {
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken, _cts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose venceu a corrida: enumeração tardia encerra limpa, sem vazar exceção.
+            }
+
+            if (linkedCts == null)
+                yield break;
+
+            using (linkedCts)
             while (!linkedCts.Token.IsCancellationRequested)
             {
                 ChannelMessage msg;
