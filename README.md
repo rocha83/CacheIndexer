@@ -134,6 +134,30 @@ var config = new CacheIndexerConfig
 
 Derived opt-in contract (`Rochas.Data.Specification` >= 1.7.0) for dedupe/idempotency claims: `TryAdd(key, item, ttl)` inserts only if absent and returns `true` only for the race winner, `Exists(key)` reports presence within TTL, and `TryExpire(key, ttl)` resets the TTL. `ICacheProvider` itself is unchanged (no TTL, `Put` returns `void`). Per provider: `InMemoryCacheProvider` (same store as `Get`/`Put`, lazy expiry); `DistributedCacheProvider` (Redis/Garnet `SET NX PX` when built from a connection string; process-local claim when built over an external `IDistributedCache`); `CompositeCacheProvider` (claim starts at L2, rolls back on L1 conflict); `PersistenceChannelCacheProvider` (delegates to the inner provider and broadcasts `Put` only for the winner; TTL itself is node-local, not replicated). Detect by pattern: `if (provider is IAtomicCacheProvider atomic && atomic.TryAdd(key, item, ttl)) { /* winner only */ }`. Atomic cache is not durable storage — financial claims still belong in a database unique index.
 
+Example — dedupe with a 24h window:
+
+```csharp
+using System;
+using Rochas.CacheIndexer.Providers;
+using Rochas.Data.Specification.Interfaces;
+
+ICacheProvider provider = new InMemoryCacheProvider(); // or DistributedCacheProvider("localhost:6379")
+
+if (provider is IAtomicCacheProvider atomic)
+{
+    var key = "payment:evt-42";
+
+    if (atomic.TryAdd(key, "seen", TimeSpan.FromHours(24)))
+    {
+        ProcessPaymentEvent(); // exactly once within the TTL window
+    }
+    else if (atomic.Exists(key))
+    {
+        atomic.TryExpire(key, TimeSpan.FromHours(24)); // sliding window: refresh TTL
+    }
+}
+```
+
 Object/POCO caching with pluggable providers, decoupled from concrete implementations. The static `DataCache` facade centralizes access:
 
 ```csharp
@@ -433,6 +457,30 @@ var config = new CacheIndexerConfig
 #### Operações atômicas (IAtomicCacheProvider, desde a v1.4.0)
 
 Contrato opt-in derivado (`Rochas.Data.Specification` >= 1.7.0) para dedupe/claims de idempotência: `TryAdd(chave, item, ttl)` insere apenas se ausente e retorna `true` somente para o vencedor da corrida, `Exists(chave)` indica presença dentro do TTL e `TryExpire(chave, ttl)` redefine o TTL. O `ICacheProvider` permanece inalterado (sem TTL, `Put` retorna `void`). Por provedor: `InMemoryCacheProvider` (mesmo store do `Get`/`Put`, expiração preguiçosa); `DistributedCacheProvider` (`SET NX PX` no Redis/Garnet quando construído com connection string; claim local ao processo quando construído sobre um `IDistributedCache` externo); `CompositeCacheProvider` (claim nasce na L2 e é desfeito em conflito na L1); `PersistenceChannelCacheProvider` (delega ao provedor interno e publica `Put` somente para o vencedor; o TTL em si é local ao nó, não replicado). Detecção por pattern: `if (provider is IAtomicCacheProvider atomic && atomic.TryAdd(chave, item, ttl)) { /* só o vencedor */ }`. Cache atômico não é armazenamento durável — claims financeiros continuam pertencendo a um índice único no banco.
+
+Exemplo — dedupe com janela de 24h:
+
+```csharp
+using System;
+using Rochas.CacheIndexer.Providers;
+using Rochas.Data.Specification.Interfaces;
+
+ICacheProvider provider = new InMemoryCacheProvider(); // ou DistributedCacheProvider("localhost:6379")
+
+if (provider is IAtomicCacheProvider atomic)
+{
+    var key = "payment:evt-42";
+
+    if (atomic.TryAdd(key, "seen", TimeSpan.FromHours(24)))
+    {
+        ProcessPaymentEvent(); // exatamente uma vez dentro da janela de TTL
+    }
+    else if (atomic.Exists(key))
+    {
+        atomic.TryExpire(key, TimeSpan.FromHours(24)); // janela deslizante: renova o TTL
+    }
+}
+```
 
 Cache de entidades/POCOs com provedores plugáveis, desacoplado de implementação concreta. A fachada estática `DataCache` concentra o acesso:
 
@@ -734,6 +782,30 @@ var config = new CacheIndexerConfig
 
 Contrato opt-in derivado (`Rochas.Data.Specification` >= 1.7.0) para deduplicación/claims de idempotencia: `TryAdd(clave, elemento, ttl)` inserta solo si está ausente y devuelve `true` únicamente al ganador de la carrera, `Exists(clave)` indica presencia dentro del TTL y `TryExpire(clave, ttl)` restablece el TTL. `ICacheProvider` no cambia (sin TTL, `Put` devuelve `void`). Por proveedor: `InMemoryCacheProvider` (mismo almacén que `Get`/`Put`, expiración perezosa); `DistributedCacheProvider` (`SET NX PX` en Redis/Garnet cuando se construye con cadena de conexión; claim local al proceso cuando se construye sobre un `IDistributedCache` externo); `CompositeCacheProvider` (el claim nace en L2 y se deshace ante conflicto en L1); `PersistenceChannelCacheProvider` (delega en el proveedor interno y publica `Put` solo para el ganador; el TTL en sí es local al nodo, no se replica). Detección por patrón: `if (provider is IAtomicCacheProvider atomic && atomic.TryAdd(clave, elemento, ttl)) { /* solo el ganador */ }`. La caché atómica no es almacenamiento duradero: los claims financieros siguen perteneciendo a un índice único en la base de datos.
 
+Ejemplo — deduplicación con ventana de 24 h:
+
+```csharp
+using System;
+using Rochas.CacheIndexer.Providers;
+using Rochas.Data.Specification.Interfaces;
+
+ICacheProvider provider = new InMemoryCacheProvider(); // o DistributedCacheProvider("localhost:6379")
+
+if (provider is IAtomicCacheProvider atomic)
+{
+    var key = "payment:evt-42";
+
+    if (atomic.TryAdd(key, "seen", TimeSpan.FromHours(24)))
+    {
+        ProcessPaymentEvent(); // exactamente una vez dentro de la ventana TTL
+    }
+    else if (atomic.Exists(key))
+    {
+        atomic.TryExpire(key, TimeSpan.FromHours(24)); // ventana deslizante: renueva el TTL
+    }
+}
+```
+
 Caché de entidades/POCOs con proveedores conectables, desacoplado de la implementación concreta. La fachada estática `DataCache` centraliza el acceso:
 
 ```csharp
@@ -1034,6 +1106,30 @@ var config = new CacheIndexerConfig
 
 Contrat opt-in dérivé (`Rochas.Data.Specification` >= 1.7.0) pour la déduplication/les claims d'idempotence : `TryAdd(clé, élément, ttl)` insère uniquement si absent et renvoie `true` uniquement au gagnant de la course, `Exists(clé)` indique une présence dans le TTL et `TryExpire(clé, ttl)` redéfinit le TTL. `ICacheProvider` reste inchangé (pas de TTL, `Put` renvoie `void`). Par fournisseur : `InMemoryCacheProvider` (même magasin que `Get`/`Put`, expiration paresseuse) ; `DistributedCacheProvider` (`SET NX PX` sur Redis/Garnet lorsqu'il est construit avec une chaîne de connexion ; claim local au processus lorsqu'il est construit sur un `IDistributedCache` externe) ; `CompositeCacheProvider` (le claim naît en L2 et est annulé en cas de conflit en L1) ; `PersistenceChannelCacheProvider` (délègue au fournisseur interne et publie `Put` uniquement pour le gagnant ; le TTL lui-même est local au nœud, non répliqué). Détection par pattern : `if (provider is IAtomicCacheProvider atomic && atomic.TryAdd(clé, élément, ttl)) { /* gagnant uniquement */ }`. Le cache atomique n'est pas un stockage durable : les claims financiers appartiennent toujours à un index unique en base de données.
 
+Exemple — déduplication avec fenêtre de 24 h :
+
+```csharp
+using System;
+using Rochas.CacheIndexer.Providers;
+using Rochas.Data.Specification.Interfaces;
+
+ICacheProvider provider = new InMemoryCacheProvider(); // ou DistributedCacheProvider("localhost:6379")
+
+if (provider is IAtomicCacheProvider atomic)
+{
+    var key = "payment:evt-42";
+
+    if (atomic.TryAdd(key, "seen", TimeSpan.FromHours(24)))
+    {
+        ProcessPaymentEvent(); // exactement une fois dans la fenêtre TTL
+    }
+    else if (atomic.Exists(key))
+    {
+        atomic.TryExpire(key, TimeSpan.FromHours(24)); // fenêtre glissante : renouvelle le TTL
+    }
+}
+```
+
 Cache d'entités/POCO avec des fournisseurs enfichables, découplé de l'implémentation concrète. La façade statique `DataCache` centralise l'accès :
 
 ```csharp
@@ -1333,6 +1429,30 @@ var config = new CacheIndexerConfig
 #### Atomare Operationen (IAtomicCacheProvider, seit v1.4.0)
 
 Abgeleitetes Opt-in-Vertragsinterface (`Rochas.Data.Specification` >= 1.7.0) für Dedupe-/Idempotenz-Claims: `TryAdd(Schlüssel, Element, ttl)` fügt nur ein, wenn abwesend, und liefert nur dem Gewinner des Rennens `true`, `Exists(Schlüssel)` meldet Vorhandensein innerhalb der TTL und `TryExpire(Schlüssel, ttl)` setzt die TTL zurück. `ICacheProvider` bleibt unverändert (keine TTL, `Put` gibt `void` zurück). Pro Anbieter: `InMemoryCacheProvider` (derselbe Store wie `Get`/`Put`, träge Ablaufprüfung); `DistributedCacheProvider` (`SET NX PX` auf Redis/Garnet bei Konstruktion mit Verbindungszeichenfolge; prozesslokaler Claim bei Konstruktion über ein externes `IDistributedCache`); `CompositeCacheProvider` (Claim entsteht in L2 und wird bei L1-Konflikt zurückgenommen); `PersistenceChannelCacheProvider` (delegiert an den inneren Anbieter und veröffentlicht `Put` nur für den Gewinner; die TTL selbst ist knotenlokal, nicht repliziert). Erkennung per Pattern: `if (provider is IAtomicCacheProvider atomic && atomic.TryAdd(Schlüssel, Element, ttl)) { /* nur Gewinner */ }`. Atomarer Cache ist kein dauerhafter Speicher: Finanz-Claims gehören weiterhin in einen eindeutigen Datenbankindex.
+
+Beispiel — Dedupe mit 24-h-Fenster:
+
+```csharp
+using System;
+using Rochas.CacheIndexer.Providers;
+using Rochas.Data.Specification.Interfaces;
+
+ICacheProvider provider = new InMemoryCacheProvider(); // oder DistributedCacheProvider("localhost:6379")
+
+if (provider is IAtomicCacheProvider atomic)
+{
+    var key = "payment:evt-42";
+
+    if (atomic.TryAdd(key, "seen", TimeSpan.FromHours(24)))
+    {
+        ProcessPaymentEvent(); // genau einmal innerhalb des TTL-Fensters
+    }
+    else if (atomic.Exists(key))
+    {
+        atomic.TryExpire(key, TimeSpan.FromHours(24)); // gleitendes Fenster: TTL auffrischen
+    }
+}
+```
 
 Objekte/POCOs mit ansteckbaren Anbietern cachen, entkoppelt von konkreten Implementierungen. Die statische Fassade `DataCache` bündelt den Zugriff:
 
